@@ -7,45 +7,54 @@ An intelligent Resume-to-Job Matching system built for the Redrob AI Campus Hack
 - **Language:** Pure Python (No external dependencies)
 - **Standard Libraries:** `math`
 - **Algorithms Implemented from Scratch:**
-  - Skill Normalization & Tokenization
-  - Term Frequency-Inverse Document Frequency (TF-IDF)
-  - Cosine Similarity
+  - Optimized Skill Normalization & Tokenization
+  - Sparse Term Frequency-Inverse Document Frequency (TF-IDF)
+  - Sparse Cosine Similarity
   - Ranking System
 
 *Note: The implementation strictly adheres to the constraint of not using ML/Data Science libraries like `scikit-learn`, `numpy`, or `pandas`.*
 
+## ⚡ Performance Optimizations
+
+The matching engine has been highly optimized for efficiency:
+
+| Feature | Optimization | Impact |
+|---|---|---|
+| **Normalization** | O(1) Dictionary lookups for aliases | Replaces O(m) linear scans per token. |
+| **TF-IDF Storage** | Sparse Vector representation | Only non-zero skills are stored and processed. |
+| **Similarity** | Sparse Dot Product | Skips redundant zero-multiplications. |
+| **Pre-computation** | Cached Magnitudes | Magnitude calculation is done once per vector. |
+| **DF Calculation** | Single-pass scan | Counts document frequencies in one pass across the corpus. |
+
 ## 📋 Features & Workflow
 
-The matching engine processes data through a comprehensive, multi-stage pipeline:
+The matching engine processes data through a comprehensive, optimized pipeline:
 
 ### 1. Skill Normalization Pipeline
 Raw skill strings from both resumes and Job Descriptions (JDs) are processed through a rigorous normalization phase:
 - **Tokenization:** Splits raw strings by commas, trims whitespace, and converts to lowercase.
-- **Multi-Word Phrase Matching:** Identifies compound skills (e.g., "machine learning" → "machine_learning") *before* matching single tokens, ensuring semantic integrity.
-- **Alias Mapping:** Standardizes various spellings and synonyms using a predefined dictionary (e.g., "pyhton" → "python", "js" → "javascript").
-- **Unknown Token Removal:** Discards any unrecognized skills not present in the master aliases dictionary.
-- **Deduplication:** Removes duplicate skills from a single document while preserving the original order of appearance.
+- **O(1) Mapping:** Uses a pre-computed alias dictionary to handle both single tokens and multi-word phrases (e.g., "spring boot" → "spring_boot") in constant time.
+- **Deduplication:** Uses dictionary keys to remove duplicate skills while preserving the original order of appearance.
 
 ### 2. Vocabulary Construction
-A master vocabulary list is built dynamically containing all unique, normalized skills found across **only** the resume dataset. This defines the feature space for our vectors.
+A master vocabulary and a reverse index (lookup map) are built dynamically from the resume dataset. This index allows for O(1) mapping of skills to their respective vector dimensions.
 
 ### 3. TF-IDF Calculation
-Vectors are calculated manually:
-- **Term Frequency (TF):** Calculated as `1 / total_unique_skills` for each skill in a resume, reflecting that each skill holds equal weight within that specific resume after deduplication.
-- **Document Frequency (DF):** Counts how many resumes contain each skill.
-- **Inverse Document Frequency (IDF):** Calculated as `ln(Total Resumes / DF)`. No smoothing techniques are applied.
-- **TF-IDF Vector:** The final vector for each resume is the product of `TF * IDF` aligned with the master vocabulary.
+Vectors are calculated manually using a sparse approach:
+- **Term Frequency (TF):** Calculated as `1 / total_unique_skills`.
+- **Document Frequency (DF):** Calculated in a single efficient pass over the resume corpus.
+- **Inverse Document Frequency (IDF):** Calculated as `ln(Total Resumes / DF)`.
+- **Sparse TF-IDF:** Only non-zero components are stored in a dictionary, significantly reducing memory footprint and processing time.
 
 ### 4. Job Description Vectors
-Job descriptions (combining required and preferred skills) are mapped to the same vocabulary using a **binary vector** (1 if the skill is present in the JD, 0 if it is not).
+Job descriptions are mapped to a set of indices from the resume vocabulary and a pre-computed magnitude for efficient similarity comparison.
 
-### 5. Cosine Similarity Calculation
-The engine computes the cosine similarity between each resume's TF-IDF vector and each JD's binary vector. This measures the cosine of the angle between the two multi-dimensional vectors, providing a normalized score between 0 and 1 indicating their alignment.
+### 5. Sparse Cosine Similarity Calculation
+The engine computes the cosine similarity by iterating **only** over the non-zero skills present in the resume. 
 - **Formula Used:** `(A · B) / (|A| × |B|)`
-- Calculated using native Python loops and math functions.
+- This sparse implementation is significantly faster than dense vector multiplication as it avoids thousands of zero-product operations.
 
 ### 6. Candidate Ranking
-- Candidates are scored for each Job Description based on their cosine similarity.
 - Results are sorted in descending order of their score.
 - **Tie-Breaking:** If scores match, candidates are ranked alphabetically by name.
 - The top 3 candidates are selected for each role.
