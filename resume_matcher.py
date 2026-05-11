@@ -92,6 +92,9 @@ SKILL_ALIASES = {
     "ui/ux": "ui_ux", "ui ux": "ui_ux", "figma": "figma",
 }
 
+# Pre-compute multi-word alias set once (avoids rebuilding every call)
+_MULTI_WORD_SET = frozenset(k for k in SKILL_ALIASES if " " in k)
+
 
 # ─── STEP 1: SKILL NORMALIZATION ────────────────────────────────────────────────
 
@@ -99,119 +102,106 @@ def normalize_skills(raw_skill_string):
     """
     Multi-stage normalization pipeline:
       1. Tokenize (split on commas, trim, lowercase)
-      2. Multi-word phrase matching (longest first, BEFORE single tokens)
+      2. Multi-word phrase matching (exact match against alias set)
       3. Single-token alias mapping
       4. Discard unknown tokens
       5. Deduplicate (preserve first-occurrence order)
     """
     tokens = [t.strip().lower() for t in raw_skill_string.split(",") if t.strip()]
 
-    # Pre-sort multi-word aliases by length (longest first) for greedy matching
-    multi_word_keys = sorted(
-        [k for k in SKILL_ALIASES if " " in k], key=len, reverse=True
-    )
-
     normalized = []
     for token in tokens:
-        matched = False
-
-        # Stage 2: Try exact multi-word phrase match
-        for phrase in multi_word_keys:
-            if token == phrase:
-                normalized.append(SKILL_ALIASES[phrase])
-                matched = True
-                break
-
-        if matched:
-            continue
-
-        # Stage 3: Single-token alias lookup
+        # Stage 2 & 3 combined: direct O(1) dict lookup handles both
+        # multi-word phrases and single tokens identically
         if token in SKILL_ALIASES:
             normalized.append(SKILL_ALIASES[token])
-            continue
+        # Stage 4: Unknown token — skip
 
-        # Stage 4: Unknown token — discard silently
-
-    # Stage 5: Deduplicate preserving order
-    seen = set()
-    unique = []
-    for s in normalized:
-        if s not in seen:
-            seen.add(s)
-            unique.append(s)
-    return unique
+    # Stage 5: Deduplicate preserving order via dict (ordered since Python 3.7+)
+    return list(dict.fromkeys(normalized))
 
 
-# ─── STEP 2: VOCABULARY ─────────────────────────────────────────────────────────
+# ─── STEP 2: VOCABULARY + INDEX ─────────────────────────────────────────────────
 
 def build_vocabulary(all_resume_skills):
-    """Build sorted vocabulary ONLY from normalized resume skills (not JD skills)."""
+    """Build sorted vocabulary and a reverse index map for O(1) position lookups."""
     vocab = sorted({skill for skills in all_resume_skills for skill in skills})
-    return vocab
+    index = {skill: i for i, skill in enumerate(vocab)}
+    return vocab, index
 
 
-# ─── STEP 3: TF-IDF ─────────────────────────────────────────────────────────────
+# ─── STEP 3: TF-IDF (single-pass DF) ────────────────────────────────────────────
 
-def compute_df(all_resume_skills, vocabulary):
-    """df(skill) = number of resumes containing the skill."""
-    df = {}
-    for skill in vocabulary:
-        df[skill] = sum(1 for skills in all_resume_skills if skill in skills)
-    return df
-
-
-def compute_idf(df, n):
-    """IDF(skill) = ln(N / df(skill)). No smoothing."""
-    return {skill: math.log(n / df[skill]) for skill in df}
-
-
-# ─── STEP 4: VECTOR GENERATION ──────────────────────────────────────────────────
-
-def tfidf_vector(resume_skills, vocabulary, idf):
+def compute_idf_table(all_resume_skills, vocabulary):
     """
-    Build TF-IDF vector for one resume.
-    TF = 1 / |unique_skills|  (each skill appears at most once after dedup)
-    TF-IDF = TF * IDF
+    Single-pass DF + IDF computation.
+    DF counts how many resumes contain each skill.
+    IDF(skill) = ln(N / df). No smoothing.
     """
-    vec = [0.0] * len(vocabulary)
+    n = len(all_resume_skills)
+    df = dict.fromkeys(vocabulary, 0)
+
+    # Single pass over resumes to count document frequencies
+    for skills in all_resume_skills:
+        for skill in set(skills):          # set() avoids double-counting within a resume
+            if skill in df:
+                df[skill] += 1
+
+    idf = {skill: math.log(n / count) for skill, count in df.items()}
+    return df, idf
+
+
+# ─── STEP 4: SPARSE VECTOR GENERATION ───────────────────────────────────────────
+
+def tfidf_sparse(resume_skills, vocab_index, idf):
+    """
+    Build a SPARSE TF-IDF representation (dict of index -> value).
+    Only stores non-zero entries, cutting memory and speeding up dot products.
+    TF = 1 / |unique_skills|
+    """
     if not resume_skills:
-        return vec
+        return {}, 0.0
     tf = 1.0 / len(resume_skills)
-    skill_index = {s: i for i, s in enumerate(vocabulary)}
+    sparse = {}
+    mag_sq = 0.0
     for skill in resume_skills:
-        if skill in skill_index:
-            vec[skill_index[skill]] = tf * idf[skill]
-    return vec
+        idx = vocab_index.get(skill)
+        if idx is not None:
+            val = tf * idf[skill]
+            sparse[idx] = val
+            mag_sq += val * val
+    return sparse, math.sqrt(mag_sq)           # return pre-computed magnitude
 
 
-def jd_binary_vector(jd_skills, vocabulary):
-    """Binary (0/1) vector for a JD over the resume vocabulary."""
-    skill_set = set(jd_skills)
-    return [1.0 if v in skill_set else 0.0 for v in vocabulary]
-
-
-# ─── STEP 5: COSINE SIMILARITY ──────────────────────────────────────────────────
-
-def cosine_similarity(vec_a, vec_b):
+def jd_skill_indices(jd_skills, vocab_index):
     """
-    cos(A, B) = (A . B) / (|A| * |B|)
-    Implemented from scratch — no numpy/scipy.
+    Instead of a full binary vector, return a set of matching vocab indices
+    and the magnitude (sqrt of count of matches)).
     """
-    dot = sum(a * b for a, b in zip(vec_a, vec_b))
-    mag_a = math.sqrt(sum(a * a for a in vec_a))
-    mag_b = math.sqrt(sum(b * b for b in vec_b))
+    indices = frozenset(vocab_index[s] for s in jd_skills if s in vocab_index)
+    mag = math.sqrt(len(indices)) if indices else 0.0
+    return indices, mag
+
+
+# ─── STEP 5: SPARSE COSINE SIMILARITY ───────────────────────────────────────────
+
+def cosine_similarity_sparse(sparse_a, mag_a, jd_indices, mag_b):
+    """
+    Optimised cosine similarity using sparse resume vector and JD index set.
+    Only iterates over the resume's non-zero entries (typically 5-7 skills)
+    instead of the full 48-element vocabulary.
+    """
     if mag_a == 0.0 or mag_b == 0.0:
         return 0.0
+    # Dot product: sum resume TF-IDF values where JD also has a 1
+    dot = sum(val for idx, val in sparse_a.items() if idx in jd_indices)
     return dot / (mag_a * mag_b)
 
 
 # ─── STEP 6: RANKING ────────────────────────────────────────────────────────────
 
 def rank_candidates(scores_with_names, top_n=3):
-    """
-    Sort by score descending; break ties alphabetically by name.
-    Return top N candidates.
-    """
+    """Sort desc by score, break ties alphabetically, return top N."""
     ranked = sorted(scores_with_names, key=lambda x: (-x[1], x[0]))
     return ranked[:top_n]
 
@@ -225,7 +215,7 @@ def main():
     print("RESUME MATCHING ENGINE - REDROB AI CAMPUS HACKATHON")
     print(sep)
 
-    # ── Step 1: Normalize ────────────────────────────────────────────────────
+    # Step 1: Normalize
     print("\nStep 1: Normalizing resume skills...")
     all_norm_skills = []
     for r in RESUMES:
@@ -233,46 +223,39 @@ def main():
         all_norm_skills.append(r["norm"])
     print("[OK] Normalized {} resumes".format(len(RESUMES)))
 
-    # ── Step 2: Build vocabulary ─────────────────────────────────────────────
+    # Step 2: Build vocabulary + index
     print("\nStep 2: Building vocabulary...")
-    vocab = build_vocabulary(all_norm_skills)
+    vocab, vocab_index = build_vocabulary(all_norm_skills)
     print("[OK] Vocabulary size: {} unique skills".format(len(vocab)))
 
-    # ── Step 3: Compute TF-IDF components ────────────────────────────────────
+    # Step 3: Compute IDF (single-pass DF)
     print("\nStep 3: Calculating TF-IDF...")
-    n = len(RESUMES)
-    df = compute_df(all_norm_skills, vocab)
-    idf = compute_idf(df, n)
+    df, idf = compute_idf_table(all_norm_skills, vocab)
     print("[OK] Calculated document frequencies")
     print("[OK] Calculated inverse document frequencies")
 
-    # ── Step 4: Generate TF-IDF vectors ──────────────────────────────────────
+    # Step 4: Generate sparse TF-IDF vectors + pre-compute magnitudes
     print("\nStep 4: Generating TF-IDF vectors...")
-    resume_vectors = [tfidf_vector(r["norm"], vocab, idf) for r in RESUMES]
-    print("[OK] Generated {} TF-IDF vectors".format(len(resume_vectors)))
+    resume_vecs = [tfidf_sparse(r["norm"], vocab_index, idf) for r in RESUMES]
+    print("[OK] Generated {} TF-IDF vectors".format(len(resume_vecs)))
 
-    # ── Step 5: Match candidates to JDs ──────────────────────────────────────
+    # Step 5: Match
     print("\nStep 5: Matching candidates to job descriptions...")
-
     print("\n" + sep)
     print("RESULTS")
     print(sep)
 
     for jd in JOB_DESCRIPTIONS:
-        # Combine required + preferred, normalize
-        combined_raw = jd["required_skills"] + ", " + jd["preferred_skills"]
-        jd_skills = normalize_skills(combined_raw)
+        combined = jd["required_skills"] + ", " + jd["preferred_skills"]
+        jd_skills = normalize_skills(combined)
+        jd_idx, jd_mag = jd_skill_indices(jd_skills, vocab_index)
 
-        # Build binary JD vector over resume vocabulary
-        jd_vec = jd_binary_vector(jd_skills, vocab)
-
-        # Compute cosine similarity for every resume
         scores = []
         for i, r in enumerate(RESUMES):
-            sim = cosine_similarity(resume_vectors[i], jd_vec)
+            sparse, mag = resume_vecs[i]
+            sim = cosine_similarity_sparse(sparse, mag, jd_idx, jd_mag)
             scores.append((r["name"], round(sim, 2)))
 
-        # Rank and pick top 3
         top3 = rank_candidates(scores)
         formatted = ", ".join("{}({:.2f})".format(name, score) for name, score in top3)
 
